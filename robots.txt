@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://daigorou-addon.github.io/pricescope/sitemap.xml
