@@ -1,0 +1,35 @@
+name: Update price data
+
+# 日本の物価（消費者物価指数）は月1回公表。時計役（Cloudflare Worker）から
+# 毎月19〜25日の13:37（日本時間）に起こされる。GitHub側の定期実行は保険。
+on:
+  schedule:
+    - cron: "37 4 19-25 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test (mocked data)
+        run: python tests/test_update.py
+      - name: Update data
+        run: python scripts/update.py
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || git commit -m "Update price data"
+          git push
