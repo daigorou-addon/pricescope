@@ -205,6 +205,12 @@ def fetch_city_prices(month):
     return merged
 
 
+def fmt_month(value):
+    """'202611' or '2026-11' -> '2026-11'."""
+    digits = str(value).replace("-", "")
+    return "%s-%s" % (digits[:4], digits[4:6])
+
+
 def build():
     names, names_en, codes, months = parse_cpi(fetch(CPI_2025))
     names20, _en20, codes20, months20 = parse_cpi(fetch(CPI_2020))
@@ -281,8 +287,8 @@ def build():
     ranked = [it for it in items if it["y1"] is not None]
     jst = timezone(timedelta(hours=9))
     data = {
-        "month": "%s-%s" % (latest[:4], latest[4:]),
-        "city_month": "%s-%s" % (city_month[:4], city_month[4:]),
+        "month": fmt_month(latest),
+        "city_month": fmt_month(city_month),
         "generated_at": datetime.now(jst).strftime("%Y-%m-%d %H:%M JST"),
         "total": total,
         "counts": {

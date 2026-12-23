@@ -13,6 +13,12 @@ def test_shift_month():
     assert update.shift_month("202601", -1) == "202512"
 
 
+def test_fmt_month():
+    assert update.fmt_month("202611") == "2026-11"
+    assert update.fmt_month("2026-11") == "2026-11"
+    assert update.fmt_month("2026--11") == "2026-11"
+
+
 def test_pct():
     assert update.pct(110.0, 100.0) == 10.0
     assert update.pct(90.0, 100.0) == -10.0
@@ -46,6 +52,7 @@ def test_parse_city_sheet():
 
 if __name__ == "__main__":
     test_shift_month()
+    test_fmt_month()
     test_pct()
     test_parse_cpi()
     test_parse_city_sheet()
