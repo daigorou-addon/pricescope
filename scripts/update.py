@@ -2,12 +2,13 @@
 """PriceScope data updater.
 
 Sources (no API key / no registration needed):
-- Consumer Price Index item indexes (national), Statistics Bureau direct CSV:
-    https://www.stat.go.jp/data/cpi/2025/csv/zmi2025aa.csv  (2025 base, 589 items)
-    https://www.stat.go.jp/data/cpi/2020/csv/zmi2020aa.csv  (2020 base, for 5-year change)
-  The 1-year change uses the current (2025) base; the 5-year change uses the
-  previous (2020) base series matched by item code, because the 2025-base
-  series only starts in Jan 2025. Ratios are computed within one base each.
+- Consumer Price Index long time-series item indexes (national), published
+  on e-Stat as public files. This is the current-base connected index:
+  older months are converted to the current base, so the 1-year change,
+  5-year change and trend line all come from one consistent series. The
+  file ID changes every month and the base year changes at each rebasing,
+  so both are discovered from the e-Stat file search instead of being
+  hard-coded.
 - Retail prices by city (主要品目の都市別小売価格, Retail Price Survey):
   Excel files published on e-Stat as public files (no app ID). The file IDs
   change every month, so they are discovered from the e-Stat file search.
@@ -31,8 +32,7 @@ from xml.etree import ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "latest.json")
 UA = {"User-Agent": "Mozilla/5.0 (PriceScope data updater)"}
-CPI_2025 = "https://www.stat.go.jp/data/cpi/2025/csv/zmi2025aa.csv"
-CPI_2020 = "https://www.stat.go.jp/data/cpi/2020/csv/zmi2020aa.csv"
+LONG_SERIES_TITLE = "全国1品目別価格指数（1970年1月～最新月）"
 MAJORS = ["食料", "住居", "光熱・水道", "家具・家事用品", "被服及び履物",
           "保健医療", "交通・通信", "教育", "教養娯楽", "諸雑費"]
 CITIES = ["札幌市", "仙台市", "東京都区部", "名古屋市",
@@ -75,6 +75,113 @@ def pct(now, before):
     if now is None or before is None or before == 0:
         return None
     return round((now / before - 1) * 100, 1)
+
+
+def _plain_text(fragment):
+    return re.sub(r"\s+", "", html_lib.unescape(re.sub(r"<[^>]+>", "", fragment)))
+
+
+def find_long_series_candidates(html):
+    """Return [(base_year, survey_yyyymm, statInfId)] for the national
+    monthly long time-series item-index CSV, newest base first.
+
+    A file is accepted only when its own title link (stat_infid=ID) reads
+    exactly LONG_SERIES_TITLE. The neighbouring month-on-month and
+    year-on-year files have other titles, so they can never be picked.
+    The classification and survey month are those listed just before it.
+    """
+    candidates = []
+    pattern = r"<a\b[^>]*?stat_infid=(\d+)[^>]*>(.*?)</a>"
+    for match in re.finditer(pattern, html, re.S):
+        if _plain_text(match.group(2)) != LONG_SERIES_TITLE:
+            continue
+        sid = match.group(1)
+        before = _plain_text(html[max(0, match.start() - 20000):match.start()])
+        classes = re.findall(
+            r"(20\d\d)年基準消費者物価指数/長期時系列データ/品目別価格指数/"
+            r"(全国|東京都区部)/(月次|年平均|年度平均)", before)
+        surveys = re.findall(r"調査年月(20\d\d)年(\d{1,2})月", before)
+        if not classes or not surveys:
+            continue
+        base_year, area, cycle = classes[-1]
+        if area != "全国" or cycle != "月次":
+            continue
+        survey = "%04d%02d" % (int(surveys[-1][0]), int(surveys[-1][1]))
+        cand = (int(base_year), survey, sid)
+        if cand not in candidates:
+            candidates.append(cand)
+    return sorted(candidates, key=lambda c: c[:2], reverse=True)
+
+
+def check_index_values(codes, months):
+    """Raise unless the all-items values look like index levels (about
+    100), not percentage changes from a neighbouring file."""
+    i = codes.index("0001")
+    latest = max(months)
+    for delta in (0, -12, -60):
+        month = shift_month(latest, delta)
+        value = num(months.get(month, []), i)
+        if value is None or not 50 <= value <= 300:
+            raise RuntimeError("not an index series: all-items %s=%s"
+                               % (month, value))
+
+
+def fetch_long_series():
+    """Discover and download the current-base connected item-index CSV.
+
+    Returns (base_year, raw_csv_bytes). Raises if no plausible file is
+    found, so a broken/empty dataset is never written over the old one.
+    """
+    query = urllib.parse.quote("全国 1 品目別価格指数（1970年1月～最新月） 長期時系列データ")
+    url = "https://www.e-stat.go.jp/stat-search/files?layout=dataset&page=1&query=" + query
+    html = fetch(url).decode("utf-8", "ignore")
+    candidates = find_long_series_candidates(html)
+    if not candidates:
+        raise RuntimeError("long time-series CPI file not found on e-Stat")
+    errors = []
+    for base_year, _survey, sid in candidates[:5]:
+        try:
+            raw = fetch("https://www.e-stat.go.jp/stat-search/file-download"
+                        "?statInfId=%s&fileKind=1" % sid)
+            names, _en, codes, months = parse_cpi(raw)
+            item_count = sum(1 for c in codes if c.isdigit() and int(c) >= 1000)
+            if item_count < 500 or not months:
+                raise RuntimeError("items=%d months=%d" % (item_count, len(months)))
+            check_index_values(codes, months)
+            print("CPI source: statInfId=%s base=%d" % (sid, base_year))
+            return base_year, raw
+        except Exception as exc:  # try the next candidate
+            errors.append("%s: %s" % (sid, exc))
+    raise RuntimeError("long time-series CPI download failed: " + "; ".join(errors))
+
+
+def validate_data(data):
+    """Refuse to publish a dataset whose rankings would be empty.
+
+    In particular, if the 5-year change is (almost) entirely missing --
+    e.g. because a source series ended -- fail here so the previous
+    data/latest.json stays in place instead of being overwritten.
+    """
+    items = data.get("items") or []
+    y1 = sum(1 for it in items if it.get("y1") is not None)
+    y5 = sum(1 for it in items if it.get("y5") is not None)
+    trend = sum(1 for it in items
+                if any(v is not None for v in (it.get("trend") or [])))
+    total = data.get("total") or {}
+    problems = []
+    if len(items) < 500:
+        problems.append("items=%d" % len(items))
+    if y1 < 400:
+        problems.append("y1 coverage=%d" % y1)
+    if y5 < 400 or (items and y5 < len(items) * 0.7):
+        problems.append("y5 coverage=%d/%d" % (y5, len(items)))
+    if trend < 400:
+        problems.append("trend coverage=%d" % trend)
+    if total.get("y1") is None or total.get("y5") is None:
+        problems.append("total y1/y5 missing")
+    if problems:
+        raise RuntimeError("refusing to write incomplete CPI data: "
+                           + ", ".join(problems))
 
 
 # --- minimal xlsx reader (stdlib only) -------------------------------------
@@ -212,18 +319,26 @@ def fmt_month(value):
 
 
 def build():
-    names, names_en, codes, months = parse_cpi(fetch(CPI_2025))
-    names20, _en20, codes20, months20 = parse_cpi(fetch(CPI_2020))
+    base_year, raw = fetch_long_series()
+    names, names_en, codes, months = parse_cpi(raw)
     latest = max(months)
     m1 = shift_month(latest, -12)
     m5 = shift_month(latest, -60)
-    if m1 not in months:
-        raise RuntimeError("1-year-ago month %s missing" % m1)
-    idx20 = {code: i for i, code in enumerate(codes20)}
+    for needed in (m1, m5):
+        if needed not in months:
+            raise RuntimeError("comparison month %s missing" % needed)
+    if os.path.exists(OUT):
+        try:
+            prev_month = json.load(open(OUT, encoding="utf-8")).get("month", "")
+        except Exception:
+            prev_month = ""
+        if prev_month and fmt_month(latest) < prev_month:
+            raise RuntimeError("source month %s is older than current %s"
+                               % (fmt_month(latest), prev_month))
 
-    # trend: last 37 months from the 2020-base series (shape only)
+    # trend: last 37 months of the same connected series
     trend_months = [shift_month(latest, -k) for k in range(36, -1, -1)]
-    trend_months = [mm for mm in trend_months if mm in months20]
+    trend_months = [mm for mm in trend_months if mm in months]
 
     items = []
     cat = None
@@ -236,17 +351,8 @@ def build():
         if not (code.isdigit() and int(code) >= 1000):
             continue
         y1 = pct(num(months[latest], i), num(months[m1], i))
-        y5 = None
-        trend = []
-        if code in idx20:
-            j = idx20[code]
-            if m5 in months20 and latest in months20:
-                y5 = pct(num(months20[latest], j), num(months20[m5], j))
-            trend = [num(months20[mm], j) for mm in trend_months]
-        if not any(v is not None for v in trend):
-            trend = [num(months[mm], i) for mm in
-                     [shift_month(latest, -k) for k in range(22, -1, -1)]
-                     if mm in months]
+        y5 = pct(num(months[latest], i), num(months[m5], i))
+        trend = [num(months[mm], i) for mm in trend_months]
         items.append({
             "code": code,
             "name": name,
@@ -259,10 +365,8 @@ def build():
         })
 
     total_i = codes.index("0001")
-    total = {"y1": pct(num(months[latest], total_i), num(months[m1], total_i))}
-    if "0001" in idx20 and m5 in months20:
-        j = idx20["0001"]
-        total["y5"] = pct(num(months20[latest], j), num(months20[m5], j))
+    total = {"y1": pct(num(months[latest], total_i), num(months[m1], total_i)),
+             "y5": pct(num(months[latest], total_i), num(months[m5], total_i))}
 
     # city retail prices (keep previous ones if the fetch fails)
     city_month = latest
@@ -288,6 +392,7 @@ def build():
     jst = timezone(timedelta(hours=9))
     data = {
         "month": fmt_month(latest),
+        "base_year": base_year,
         "city_month": fmt_month(city_month),
         "generated_at": datetime.now(jst).strftime("%Y-%m-%d %H:%M JST"),
         "total": total,
@@ -301,15 +406,19 @@ def build():
         "cities": CITIES,
         "items": items,
     }
+    validate_data(data)
     return data
 
 
 def main():
     data = build()
+    validate_data(data)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as fh:
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
         fh.write("\n")
+    os.replace(tmp, OUT)
     print("wrote %s month=%s items=%d ranked=%d"
           % (OUT, data["month"], data["counts"]["items"], data["counts"]["ranked"]))
 

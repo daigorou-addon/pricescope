@@ -50,10 +50,61 @@ def test_parse_city_sheet():
     assert out["1001"]["prices"] == {"札幌市": 4123, "東京都区部": 3544}
 
 
+def test_find_long_series_candidates():
+    index = "全国 1 品目別価格指数（1970年1月～最新月）"
+
+    def block(base, area, sid, title):
+        return ("<li>%s年基準消費者物価指数 / 長期時系列データ / 品目別価格指数 / %s / 月次</li>"
+                "<li>調査年月 2026年11月</li>"
+                '<a href="/stat-search/file-download?statInfId=%s&fileKind=1">CSV</a>'
+                '<a href="/stat-search/files?layout=dataset&stat_infid=%s">%s</a>'
+                % (base, area, sid, sid, title))
+
+    # same order as the real listing: index, month-on-month, year-on-year
+    html = (block(2025, "東京都区部", "965", index.replace("全国", "東京都区部"))
+            + block(2025, "全国", "945", index)
+            + block(2025, "全国", "950", "全国 2 品目別価格指数 前月比（1970年2月～最新月）")
+            + block(2025, "全国", "955", "全国 3 品目別価格指数 前年同月比（1971年1月～最新月）")
+            + block(2020, "全国", "844", index))
+    cands = update.find_long_series_candidates(html)
+    assert cands == [(2025, "202611", "945"), (2020, "202611", "844")], cands
+
+
+def test_check_index_values():
+    codes = ["code", "0001"]
+    months = {m: [m, "101.5"] for m in ("202111", "202511", "202611")}
+    update.check_index_values(codes, months)
+    months["202611"] = ["202611", "2.5"]  # a year-on-year file
+    try:
+        update.check_index_values(codes, months)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("percentage changes must be rejected")
+
+
+def test_validate_data_rejects_empty_y5():
+    items = [{"y1": 1.0, "y5": None, "trend": [100.0]} for _ in range(589)]
+    data = {"items": items, "total": {"y1": 2.5, "y5": None}}
+    try:
+        update.validate_data(data)
+    except RuntimeError as exc:
+        assert "y5 coverage=0/589" in str(exc)
+    else:
+        raise AssertionError("empty y5 must be rejected")
+    for it in items:
+        it["y5"] = 3.0
+    data["total"]["y5"] = 16.0
+    update.validate_data(data)
+
+
 if __name__ == "__main__":
     test_shift_month()
     test_fmt_month()
     test_pct()
     test_parse_cpi()
     test_parse_city_sheet()
+    test_find_long_series_candidates()
+    test_check_index_values()
+    test_validate_data_rejects_empty_y5()
     print("ok")
